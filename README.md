@@ -45,6 +45,34 @@ Anything other than a JSON object of such string pairs disables the
 allowlist with a warning. Unset means no symlinks out of the tree are
 followed.
 
+### Metrics
+
+k0sNgin can serve Prometheus metrics on a listener of its own, separate from
+the site:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `K0SNGIN_METRICS_PORT` | unset: no listener | Port for `/metrics` |
+| `K0SNGIN_METRICS_ADDRESS` | `127.0.0.1` | Address the listener binds; loopback, so not public |
+| `K0SNGIN_METRICS_PATHS` | `/*` | Whitespace-separated path patterns to report |
+
+Patterns: `/foo.txt` matches exactly that path (`/foo/` is just the directory
+page); `/foo/*` matches `/foo/` and everything below it, so `/*` is every
+request. A star is only allowed at the end. A request counts toward every
+pattern it matches; a path matching no pattern gets no series of its own. The
+query string is ignored. A bad pattern stops the service from starting.
+
+Metrics, in memory (they start at zero on each start):
+
+- `k0sngin_http_requests_total{path, method, code}`: `path` is the pattern,
+  `method` is `GET`, `HEAD` or `other`, `code` the exact status code.
+- `k0sngin_http_request_duration_seconds{path}`: a histogram of the time until
+  the response starts.
+- `k0sngin_render_cache_lookups_total{renderer, result}`: `hit` or `miss`.
+- `k0sngin_build_info{commit}`: the commit `X-K0sNgin-Commit` reports.
+- The Prometheus client's defaults: process CPU, memory, open files and start
+  time; Python version and garbage collection.
+
 **Security Features (Always Enabled):**
 - Path traversal protection (prevents access to files outside `K0SNGIN_TOP_LEVEL`)
 - Security headers (CSP, X-Frame-Options, X-Content-Type-Options, etc.)
