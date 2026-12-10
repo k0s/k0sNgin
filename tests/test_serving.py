@@ -144,3 +144,63 @@ def test_rate_limit_returns_429_when_exceeded():
     blocked = limited.get("/ping")
     assert blocked.status_code == 429
     assert blocked.headers.get("retry-after")
+
+
+def _limited_app(requests_per_minute, clock=None):
+    """A tiny app behind the rate limiter; returns (client, middleware)."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from k0sngin.main import RateLimitMiddleware
+
+    instances = []
+
+    class Recording(RateLimitMiddleware):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            instances.append(self)
+
+    app = FastAPI()
+
+    @app.get("/ping")
+    async def ping():
+        return {"ok": True}
+
+    kwargs = {"requests_per_minute": requests_per_minute}
+    if clock is not None:
+        kwargs["clock"] = clock
+    app.add_middleware(Recording, **kwargs)
+    client = TestClient(app)
+    client.get("/ping")  # builds the middleware stack
+    return client, instances[-1]
+
+
+def test_rate_limit_ignores_client_supplied_forwarded_for():
+    """A changing X-Forwarded-For neither escapes the limit nor adds clients."""
+    client, limiter = _limited_app(3)  # one request already made
+    for n in range(2):
+        r = client.get("/ping", headers={"X-Forwarded-For": f"203.0.113.{n}"})
+        assert r.status_code == 200
+    r = client.get("/ping", headers={"X-Forwarded-For": "203.0.113.99"})
+    assert r.status_code == 429
+    assert len(limiter.request_counts) == 1
+
+
+def test_rate_limit_keys_on_cf_connecting_ip():
+    """Each CF-Connecting-IP gets its own allowance."""
+    client, limiter = _limited_app(1)  # the peer address used its one request
+    assert client.get("/ping", headers={"CF-Connecting-IP": "198.51.100.1"}).status_code == 200
+    assert client.get("/ping", headers={"CF-Connecting-IP": "198.51.100.2"}).status_code == 200
+    assert client.get("/ping", headers={"CF-Connecting-IP": "198.51.100.1"}).status_code == 429
+
+
+def test_rate_limit_forgets_idle_clients():
+    """After a quiet minute, clients that made no request are dropped."""
+    now = [1000.0]
+    client, limiter = _limited_app(5, clock=lambda: now[0])
+    for n in range(50):
+        client.get("/ping", headers={"CF-Connecting-IP": f"198.51.100.{n}"})
+    assert len(limiter.request_counts) == 51  # 50 visitors plus the peer
+
+    now[0] += limiter.WINDOW + 1
+    client.get("/ping", headers={"CF-Connecting-IP": "192.0.2.7"})
+    assert list(limiter.request_counts) == ["192.0.2.7"]

@@ -5,7 +5,6 @@ import os
 import pathlib
 import re
 import time
-from collections import defaultdict
 from email.utils import formatdate, parsedate_to_datetime
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, RedirectResponse
@@ -146,38 +145,60 @@ app = FastAPI(
     openapi_url=None,
 )
 
-# Rate limiting middleware
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, requests_per_minute: int = 60):
+    """Allow each client `requests_per_minute` requests in any 60 seconds.
+
+    The client is ``CF-Connecting-IP``, which Cloudflare sets itself, or else
+    the connection's peer address. ``X-Forwarded-For`` is not used: Cloudflare
+    appends to it, so its first entry is whatever the client sent.
+
+    Clients with no request inside the window are forgotten, so memory is
+    bounded by the clients seen in the last minute.
+    """
+
+    WINDOW = 60  # seconds
+
+    def __init__(self, app, requests_per_minute: int = 60, clock=time.time):
         super().__init__(app)
         self.requests_per_minute = requests_per_minute
-        self.request_counts = defaultdict(list)
+        self.clock = clock
+        self.request_counts: dict[str, list[float]] = {}
+        self.last_sweep = clock()
+
+    @staticmethod
+    def client_key(request: Request) -> str:
+        cloudflare = request.headers.get("cf-connecting-ip", "").strip()
+        if cloudflare:
+            return cloudflare
+        return request.client.host if request.client else "unknown"
+
+    def sweep(self, now: float) -> None:
+        """Forget every client whose latest request is outside the window."""
+        self.request_counts = {
+            key: stamps for key, stamps in self.request_counts.items()
+            if stamps and now - stamps[-1] < self.WINDOW
+        }
+        self.last_sweep = now
 
     async def dispatch(self, request: Request, call_next):
-        # Get client IP (consider X-Forwarded-For from Cloudflare)
-        client_ip = request.client.host if request.client else "unknown"
-        if "x-forwarded-for" in request.headers:
-            # Cloudflare sets this header
-            client_ip = request.headers["x-forwarded-for"].split(",")[0].strip()
+        now = self.clock()
+        if now - self.last_sweep >= self.WINDOW:
+            self.sweep(now)
 
-        # Clean old entries (older than 1 minute)
-        current_time = time.time()
-        self.request_counts[client_ip] = [
-            timestamp for timestamp in self.request_counts[client_ip]
-            if current_time - timestamp < 60
-        ]
+        key = self.client_key(request)
+        recent = [stamp for stamp in self.request_counts.get(key, ())
+                  if now - stamp < self.WINDOW]
 
-        # Check rate limit
-        if len(self.request_counts[client_ip]) >= self.requests_per_minute:
+        if len(recent) >= self.requests_per_minute:
+            self.request_counts[key] = recent
             return Response(
                 content="Rate limit exceeded. Please try again later.",
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                headers={"Retry-After": "60"}
+                headers={"Retry-After": str(self.WINDOW)}
             )
 
-        # Record this request
-        self.request_counts[client_ip].append(current_time)
-
+        recent.append(now)
+        self.request_counts[key] = recent
         return await call_next(request)
 
 # Security headers middleware
