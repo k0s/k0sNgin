@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import time
+from contextlib import asynccontextmanager
 from email.utils import formatdate, parsedate_to_datetime
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, RedirectResponse
@@ -15,6 +16,8 @@ from .cache import RenderCache
 from .directory import collect_cascading_formatters, serve_directory
 from .formatter import apply_formatters
 from .links import is_allowed
+from .metrics import (DEFAULT_ADDRESS, DEFAULT_PATTERNS, MetricsMiddleware,
+                      RequestMetrics, parse_patterns, start_listener)
 from .path import TOP_LEVEL_DIR
 from .transformer import UNKNOWN_RENDERER, resolve_renderer
 from .version import COMMIT
@@ -138,11 +141,35 @@ def client_cache_is_fresh(request: Request, etag: str, mtime: float) -> bool:
 print(f"K0sNgin serving files from: {TOP_LEVEL_DIR}")
 print(f"K0sNgin commit: {COMMIT}")
 
+# Metrics (see metrics.py). Patterns are checked at import, so a bad one stops
+# the service from starting rather than being silently ignored.
+metrics = RequestMetrics(
+    parse_patterns(os.environ.get("K0SNGIN_METRICS_PATHS", DEFAULT_PATTERNS)), COMMIT)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    """Start the metrics listener when K0SNGIN_METRICS_PORT is set."""
+    server = None
+    port = os.environ.get("K0SNGIN_METRICS_PORT")
+    if port:
+        address = os.environ.get("K0SNGIN_METRICS_ADDRESS", DEFAULT_ADDRESS)
+        server = start_listener(int(port), address)
+        print(f"K0sNgin metrics on http://{address}:{port}/metrics")
+    try:
+        yield
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+
 # Disable API docs for security
 app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=lifespan,
 )
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -229,6 +256,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(RateLimitMiddleware,
                    requests_per_minute=int(os.environ.get("K0SNGIN_RATE_LIMIT", "60")))
 app.add_middleware(SecurityHeadersMiddleware)
+# Added last, so outermost: it times and counts every response, 429s included.
+app.add_middleware(MetricsMiddleware, metrics=metrics)
 
 # Initialize Jinja2 templates
 templates = Jinja2Templates(directory=HERE / "templates")
@@ -263,6 +292,7 @@ def serve_document(requested_path: pathlib.Path, request: Request, renderer) -> 
     source = requested_path.read_bytes()
     relative_source = requested_path.relative_to(TOP_LEVEL_DIR)
     fragment, was_cached = render_cache.get_or_render(source, relative_source, renderer)
+    metrics.render_cache_lookup(renderer.name, was_cached)
     if not was_cached:
         # Loud on purpose: with the asset pipeline pre-rendering, a miss is a
         # gap in the pipeline. This line is the signal that target is slipping.
