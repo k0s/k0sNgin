@@ -16,8 +16,8 @@ from .cache import RenderCache
 from .directory import collect_cascading_formatters, serve_directory
 from .formatter import apply_formatters
 from .links import is_allowed
-from .metrics import (DEFAULT_ADDRESS, DEFAULT_PATTERNS, MetricsMiddleware,
-                      RequestMetrics, parse_patterns, start_listener)
+from .metrics import (DEFAULT_ADDRESS, DEFAULT_TOP_PATHS, MetricsMiddleware,
+                      RequestMetrics, parse_top_paths, start_listener)
 from .path import TOP_LEVEL_DIR
 from .transformer import UNKNOWN_RENDERER, resolve_renderer
 from .version import COMMIT
@@ -141,10 +141,11 @@ def client_cache_is_fresh(request: Request, etag: str, mtime: float) -> bool:
 print(f"K0sNgin serving files from: {TOP_LEVEL_DIR}")
 print(f"K0sNgin commit: {COMMIT}")
 
-# Metrics (see metrics.py). Patterns are checked at import, so a bad one stops
-# the service from starting rather than being silently ignored.
+# Metrics (see metrics.py). The top-paths count is checked at import, so a bad
+# value stops the service from starting rather than being silently ignored.
 metrics = RequestMetrics(
-    parse_patterns(os.environ.get("K0SNGIN_METRICS_PATHS", DEFAULT_PATTERNS)), COMMIT)
+    COMMIT, parse_top_paths(os.environ.get("K0SNGIN_METRICS_TOP_PATHS",
+                                           str(DEFAULT_TOP_PATHS))))
 
 
 @asynccontextmanager

@@ -54,20 +54,22 @@ the site:
 |---|---|---|
 | `K0SNGIN_METRICS_PORT` | unset: no listener | Port for `/metrics` |
 | `K0SNGIN_METRICS_ADDRESS` | `127.0.0.1` | Address the listener binds; loopback, so not public |
-| `K0SNGIN_METRICS_PATHS` | `/*` | Whitespace-separated path patterns to report |
-
-Patterns: `/foo.txt` matches exactly that path (`/foo/` is just the directory
-page); `/foo/*` matches `/foo/` and everything below it, so `/*` is every
-request. A star is only allowed at the end. A request counts toward every
-pattern it matches; a path matching no pattern gets no series of its own. The
-query string is ignored. A bad pattern stops the service from starting.
+| `K0SNGIN_METRICS_TOP_PATHS` | `50` | How many exact paths to report (see below) |
 
 Metrics, in memory (they start at zero on each start):
 
-- `k0sngin_http_requests_total{path, method, code}`: `path` is the pattern,
-  `method` is `GET`, `HEAD` or `other`, `code` the exact status code.
-- `k0sngin_http_request_duration_seconds{path}`: a histogram of the time until
-  the response starts.
+- `k0sngin_http_requests_total{method, code}`: every request; `method` is `GET`,
+  `HEAD` or `other`, `code` the exact status code.
+- `k0sngin_http_request_duration_seconds`: a histogram of the time until the
+  response starts.
+- `k0sngin_http_requests_by_path_total{path}`: successful requests (status below
+  400) only. A request for `/foo/bar/fleem.txt` counts toward `/*`, `/foo/*`,
+  `/foo/bar/*` and `/foo/bar/fleem.txt`. Every directory prefix (ending in `*`) is
+  reported; of the exact paths, only the `K0SNGIN_METRICS_TOP_PATHS` most requested
+  since the start. Failed requests are left out, so probes for paths that don't
+  exist add no series. Paths are normalized first: `/a//b`, `/a/./b` and
+  `/a/x/../b` all count as `/a/b`. The query string is ignored. Prefixes nest, so
+  don't sum across `path`.
 - `k0sngin_render_cache_lookups_total{renderer, result}`: `hit` or `miss`.
 - `k0sngin_build_info{commit}`: the commit `X-K0sNgin-Commit` reports.
 - The Prometheus client's defaults: process CPU, memory, open files and start

@@ -1,25 +1,32 @@
-"""Prometheus metrics for k0sNgin: requests by configured path pattern.
+"""Prometheus metrics for k0sNgin.
 
-Patterns (``K0SNGIN_METRICS_PATHS``, whitespace-separated, default ``/*``):
+Every request counts toward ``k0sngin_http_requests_total{method, code}`` and
+``k0sngin_http_request_duration_seconds``.
 
-- ``/foo.txt`` matches exactly that path. ``/foo/`` is just the directory page.
-- ``/foo/*`` matches ``/foo/`` and everything below it; ``/*`` matches every
-  request. The star is only allowed at the end.
-
-A request counts toward every pattern it matches. A path that matches no
-pattern gets no series of its own, so probes for nonexistent paths cannot add
-series. Matching is on the path only; the query string is ignored.
+Successful requests (status below 400) also count toward
+``k0sngin_http_requests_by_path_total{path}``, once for each directory prefix of
+their path and once for the path itself. ``/foo/bar/fleem.txt`` counts toward
+``/*``, ``/foo/*``, ``/foo/bar/*`` and ``/foo/bar/fleem.txt``. Every prefix is
+reported; of the exact paths, only the ``K0SNGIN_METRICS_TOP_PATHS`` most
+requested since the start (default 50). Failed requests are left out, so probes
+for paths that don't exist add no series: the series are bounded by the site.
+Paths are normalized first (repeated slashes, ``.`` and ``..``), because the site
+serves ``/a//b`` and ``/a/x/../b`` as ``/a/b``.
 
 The metrics are served by their own listener, started only when
 ``K0SNGIN_METRICS_PORT`` is set, on ``K0SNGIN_METRICS_ADDRESS`` (default
 ``127.0.0.1``). Counters live in memory and start at zero on each start.
 """
 
+import heapq
+import posixpath
+import re
+import threading
 import time
-from dataclasses import dataclass
 
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Histogram, Info
 from prometheus_client import disable_created_metrics, start_http_server
+from prometheus_client.core import CounterMetricFamily
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 
@@ -27,8 +34,12 @@ from starlette.requests import Request
 # here uses them, and they double the series count.
 disable_created_metrics()
 
-DEFAULT_PATTERNS = "/*"
 DEFAULT_ADDRESS = "127.0.0.1"
+DEFAULT_TOP_PATHS = 50
+
+# A backstop on memory: paths and prefixes past this many are not tracked.
+# The site has a few thousand files, so it is not reached in normal use.
+MAX_TRACKED = 10_000
 
 # Most responses are file reads or render-cache hits: resolve the low end.
 DURATION_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
@@ -36,68 +47,108 @@ DURATION_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
 
 METHODS = frozenset({"GET", "HEAD"})
 
-
-@dataclass(frozen=True)
-class PathPattern:
-    """One configured pattern: an exact path, or a prefix (written with ``*``)."""
-
-    text: str
-
-    @property
-    def is_prefix(self) -> bool:
-        return self.text.endswith("*")
-
-    def matches(self, path: str) -> bool:
-        if self.is_prefix:
-            return path.startswith(self.text[:-1])
-        return path == self.text
+BY_PATH = "k0sngin_http_requests_by_path"
+BY_PATH_HELP = ("Successful requests (status below 400), by directory prefix "
+                "(ending in *) and by the most requested exact paths.")
 
 
-def parse_patterns(text: str) -> list[PathPattern]:
-    """Parse whitespace-separated patterns; raise ValueError on a bad one."""
-    patterns = []
-    for item in text.split():
-        if not item.startswith("/"):
-            raise ValueError(f"metrics path pattern must start with '/': {item!r}")
-        if "*" in item[:-1]:
-            raise ValueError(f"'*' is only allowed at the end of a pattern: {item!r}")
-        pattern = PathPattern(item)
-        if pattern not in patterns:
-            patterns.append(pattern)
-    return patterns
+def normalize(path: str) -> str:
+    """Collapse repeated slashes and resolve ``.`` and ``..``; keep a trailing slash."""
+    collapsed = re.sub("/+", "/", path)
+    normal = posixpath.normpath(collapsed)
+    if normal != "/" and collapsed.endswith("/"):
+        normal += "/"
+    return normal
+
+
+def prefixes(path: str) -> list[str]:
+    """The directory prefixes of a normalized path, from ``/*`` down."""
+    directories = path.split("/")[1:-1]
+    return ["/" + "".join(d + "/" for d in directories[:depth]) + "*"
+            for depth in range(len(directories) + 1)]
+
+
+def parse_top_paths(text: str) -> int:
+    """Parse K0SNGIN_METRICS_TOP_PATHS; raise ValueError unless it is a count."""
+    top = int(text)
+    if top < 0:
+        raise ValueError(f"K0SNGIN_METRICS_TOP_PATHS must not be negative: {text!r}")
+    return top
+
+
+class PathCounts:
+    """Counts of successful requests by prefix and exact path, as a collector.
+
+    Every exact path's count is kept, so a path that leaves the top N and comes
+    back reports its true count, not a reset.
+    """
+
+    def __init__(self, top: int, max_tracked: int = MAX_TRACKED):
+        self.top = top
+        self.max_tracked = max_tracked
+        self._prefixes: dict[str, int] = {}
+        self._paths: dict[str, int] = {}
+        # Requests are recorded in the event loop, scrapes read in the
+        # listener's thread.
+        self._lock = threading.Lock()
+
+    def _bump(self, counts: dict[str, int], key: str) -> None:
+        if key in counts:
+            counts[key] += 1
+        elif len(counts) < self.max_tracked:
+            counts[key] = 1
+
+    def record(self, path: str) -> None:
+        path = normalize(path)
+        with self._lock:
+            for prefix in prefixes(path):
+                self._bump(self._prefixes, prefix)
+            self._bump(self._paths, path)
+
+    def describe(self):
+        yield CounterMetricFamily(BY_PATH, BY_PATH_HELP, labels=["path"])
+
+    def collect(self):
+        with self._lock:
+            prefix_counts = sorted(self._prefixes.items())
+            # Ties broken by path, so equal counts don't swap places between scrapes.
+            top = heapq.nlargest(self.top, self._paths.items(),
+                                 key=lambda item: (item[1], item[0]))
+        family = CounterMetricFamily(BY_PATH, BY_PATH_HELP, labels=["path"])
+        for path, count in prefix_counts + top:
+            family.add_metric([path], count)
+        yield family
 
 
 class RequestMetrics:
     """The metrics k0sNgin reports, registered in one registry."""
 
-    def __init__(self, patterns: list[PathPattern], commit: str,
+    def __init__(self, commit: str, top_paths: int = DEFAULT_TOP_PATHS,
                  registry: CollectorRegistry = REGISTRY):
-        self.patterns = patterns
         self.registry = registry
         self.requests = Counter(
             "k0sngin_http_requests_total",
-            "Requests, by configured path pattern, method and status code.",
-            ("path", "method", "code"), registry=registry)
+            "Requests, by method and status code.",
+            ("method", "code"), registry=registry)
         self.duration = Histogram(
             "k0sngin_http_request_duration_seconds",
-            "Time until the response starts, by configured path pattern.",
-            ("path",), buckets=DURATION_BUCKETS, registry=registry)
+            "Time until the response starts.",
+            buckets=DURATION_BUCKETS, registry=registry)
         self.render_cache = Counter(
             "k0sngin_render_cache_lookups_total",
             "Render cache lookups, by renderer and result (hit or miss).",
             ("renderer", "result"), registry=registry)
         Info("k0sngin_build", "The commit being served.",
              registry=registry).info({"commit": commit})
-        # Start every pattern's histogram at zero, so rates exist from the start.
-        for pattern in patterns:
-            self.duration.labels(pattern.text)
+        self.by_path = PathCounts(top_paths)
+        registry.register(self.by_path)
 
     def observe(self, path: str, method: str, code: int, seconds: float) -> None:
         method = method if method in METHODS else "other"
-        for pattern in self.patterns:
-            if pattern.matches(path):
-                self.requests.labels(pattern.text, method, str(code)).inc()
-                self.duration.labels(pattern.text).observe(seconds)
+        self.requests.labels(method, str(code)).inc()
+        self.duration.observe(seconds)
+        if code < 400:
+            self.by_path.record(path)
 
     def render_cache_lookup(self, renderer: str, hit: bool) -> None:
         self.render_cache.labels(renderer, "hit" if hit else "miss").inc()
